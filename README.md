@@ -8,13 +8,17 @@ Download the Cue AI desktop app from the **[Releases](../../releases)** page.
 | Windows | `cue-ai-<version>-win-x64.exe` |
 | Linux | `cue-ai-<version>-linux-x86_64.AppImage` or `cue-ai-<version>-linux-amd64.deb` |
 
-Releases whose tags end in `-qa.<n>` are **pre-releases** for testing. Every release has a `SHA256SUMS.txt` file for checking the downloads.
+Releases whose tags end in `-qa.<n>` or `-dev.<n>` are **pre-releases** for testing. Every release has a `SHA256SUMS.txt` file for checking the downloads.
 
 The installers are not code-signed yet:
 
 - **macOS:** right-click the app → *Open* the first time. If macOS says the app "is damaged", run
   `xattr -cr "/Applications/Cue AI.app"` once in Terminal (this removes the download quarantine flag).
 - **Windows:** *More info → Run anyway*.
+
+When you start a recording, Cue AI asks for the **microphone** (your voice) and for **screen sharing**.
+Screen sharing is how the operating system lets an app hear the meeting audio, meaning the candidate's voice from Zoom, Meet or Teams.
+It is **not** shared in your meeting, the candidate cannot see your screen, and Cue AI keeps only the audio. The screen image is never recorded or uploaded.
 
 ## About this repository
 

@@ -7,10 +7,14 @@
 # It clones the private source with a read-only token, runs the checks, builds the
 # installers for macOS, Windows and Linux, and attaches them to a GitHub Release here.
 # See docs/release-workflow/README.md for the setup steps.
+#
+# Runs are started by hand (Actions -> Run workflow) or, for the dev branch, by the
+# "Trigger dev desktop release" workflow in the private repository whenever dev gets
+# new app code under electron/.
 
 name: Release desktop app
 
-run-name: Release ${{ inputs.branch }} (draft=${{ inputs.draft }})
+run-name: Release ${{ inputs.branch }} (draft=${{ inputs.draft }}${{ inputs.triggered_by && format(', {0}', inputs.triggered_by) || '' }})
 
 on:
   workflow_dispatch:
@@ -20,7 +24,7 @@ on:
         type: choice
         options:
           - main
-          - feat/69-cue-electron-builds-for-macos-windows-an
+          - qa
           - dev
         default: main
       build_macos:
@@ -39,14 +43,21 @@ on:
         description: Create the release as a draft (only repository members can see it until it is published)
         type: boolean
         default: false
+      triggered_by:
+        description: Set by the automatic dev trigger (for example "push abc1234"). Leave empty when starting a run by hand.
+        type: string
+        required: false
+        default: ""
 
 # Nothing gets write access by default; only the publish job asks for it.
 permissions: {}
 
 # Never run two releases of the same branch at the same time.
+# For dev, a newer run cancels the older one: only the newest dev commit gets released.
+# main and qa runs are never cancelled; a second one waits for the first.
 concurrency:
   group: release-${{ inputs.branch }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ inputs.branch == 'dev' }}
 
 env:
   PRIVATE_REPOSITORY: infocusp-fullstack/cue-ai
@@ -232,8 +243,22 @@ jobs:
         working-directory: electron
         run: npm ci
 
+      # Always build from scratch: no Angular build cache, no old dist/ or installers.
+      # (A fresh clone has none of these, but make it explicit so a cached or reused
+      # folder can never leak an old build into a release.)
+      - name: Remove old build output and Angular cache
+        working-directory: electron
+        run: |
+          rm -rf .angular dist dist-electron release
+          # Anything created after this marker belongs to this run's build.
+          touch "${RUNNER_TEMP}/build-started"
+
       - name: Build Angular app
         working-directory: electron
+        env:
+          # Angular CLI skips its persistent build cache when CI is set; set it explicitly.
+          CI: "true"
+          NG_CLI_ANALYTICS: "false"
         run: npm run build
 
       - name: Build Electron main process
@@ -262,9 +287,28 @@ jobs:
           fi
           npm run package -- "--${TARGET_PLATFORM}"
 
-      - name: List installers (names and sizes only)
+      - name: Check the installers come from this build
         working-directory: electron/release
-        run: ls -l cue-ai-*
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          shopt -s nullglob
+          installers=(cue-ai-*.dmg cue-ai-*.zip cue-ai-*.exe cue-ai-*.AppImage cue-ai-*.deb)
+          if [ "${#installers[@]}" -eq 0 ]; then
+            echo "::error::No installers were produced"
+            exit 1
+          fi
+          for installer in "${installers[@]}"; do
+            if [[ "${installer}" != cue-ai-"${EXPECTED_VERSION}"-* ]]; then
+              echo "::error::${installer} does not match version ${EXPECTED_VERSION}"
+              exit 1
+            fi
+            if [ ! "${installer}" -nt "${RUNNER_TEMP}/build-started" ]; then
+              echo "::error::${installer} is older than this build"
+              exit 1
+            fi
+          done
+          ls -l "${installers[@]}"
 
       - name: Upload installers for the publish job
         uses: actions/upload-artifact@v4
@@ -291,20 +335,46 @@ jobs:
     permissions:
       contents: write
     steps:
+      # A newer commit may have reached the branch while this run was building.
+      # Then a newer run is (or will be) building it, so this one must not publish.
+      - name: Check this is still the newest commit of the branch
+        id: freshness
+        env:
+          PRIVATE_REPO_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
+          SOURCE_BRANCH: ${{ inputs.branch }}
+          BUILT_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          head_commit="$(git ls-remote \
+            "https://x-access-token:${PRIVATE_REPO_PAT}@github.com/${PRIVATE_REPOSITORY}.git" \
+            "refs/heads/${SOURCE_BRANCH}" | cut -f1)"
+          if [ -z "${head_commit}" ]; then
+            echo "::error::Could not read the head of ${SOURCE_BRANCH}"
+            exit 1
+          fi
+          if [ "${head_commit}" != "${BUILT_COMMIT}" ] && [ "${SOURCE_BRANCH}" = "dev" ]; then
+            echo "::notice::dev moved from ${BUILT_COMMIT:0:7} to ${head_commit:0:7} during the build; skipping publish so only the newest build is released"
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "publish=true" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Download installers
         uses: actions/download-artifact@v4
         with:
           pattern: installers-*
           merge-multiple: true
           path: installers
+        if: steps.freshness.outputs.publish == 'true'
 
       - name: Write checksums
+        if: steps.freshness.outputs.publish == 'true'
         working-directory: installers
         run: |
           sha256sum cue-ai-* > SHA256SUMS.txt
           ls -l
 
       - name: Create release and upload installers
+        if: steps.freshness.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
@@ -320,7 +390,6 @@ jobs:
           fi
 
           release_flags=()
-          [ "${IS_DRAFT}" = "true" ] && release_flags+=(--draft)
           if [ "${IS_PRERELEASE}" = "true" ]; then
             release_flags+=(--prerelease --latest=false)
           fi
@@ -330,10 +399,18 @@ jobs:
           The installers are not code-signed yet: macOS and Windows will show a security warning on first launch.
           Verify downloads with SHA256SUMS.txt."
 
+          # Upload everything to a draft first, then make it visible in one step,
+          # so a cancelled or failed upload never leaves a half-filled public release.
           gh release create "${RELEASE_TAG}" installers/* \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
             --title "Cue AI ${RELEASE_TAG}" \
             --notes "${release_notes}" \
+            --draft \
             "${release_flags[@]}"
+          if [ "${IS_DRAFT}" != "true" ]; then
+            publish_flags=(--draft=false)
+            [ "${IS_PRERELEASE}" = "true" ] && publish_flags+=(--latest=false)
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" "${publish_flags[@]}"
+          fi
           echo "Published ${RELEASE_TAG} (draft=${IS_DRAFT}, prerelease=${IS_PRERELEASE})"
